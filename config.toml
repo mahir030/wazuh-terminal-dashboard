@@ -1,0 +1,12 @@
+[manager]
+url = "https://localhost:55000"
+username = "wazuh"
+ca_file = "certs/manager-ca.pem"
+
+[indexer]
+url = "https://localhost:9200"
+ca_file = "certs/indexer-root-ca.pem"
+
+[client]
+timeout_seconds = 15
+refresh_seconds = 10
