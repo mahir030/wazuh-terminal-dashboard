@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from rich.console import Console
@@ -58,7 +59,6 @@ def dict_to_tree(data: Any, tree: Tree, key: str | None = None) -> None:
         for i, item in enumerate(data):
             dict_to_tree(item, branch, f"[{i}]")
     else:
-        # Highlight values based on type
         if isinstance(data, bool):
             val_str = f"[bold magenta]{data}[/bold magenta]"
         elif isinstance(data, (int, float)):
@@ -72,7 +72,7 @@ def dict_to_tree(data: Any, tree: Tree, key: str | None = None) -> None:
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
-        description="Read-only Wazuh 5 terminal client",
+        description="Wazuh 5 production-grade terminal dashboard and extractor.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         allow_abbrev=False,
     )
@@ -102,33 +102,44 @@ def parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--interval", type=int)
     add_output(dashboard)
 
-    # Phase 2 Extractor Parser Configuration
-    extract = commands.add_parser("extract", help="deep raw log extraction")
+    # Point 16: Improve CLI documentation with robust option coverage
+    extract = commands.add_parser(
+        "extract",
+        help="extract comprehensive logs dynamically from Wazuh indices",
+        description="Query the indexer, validate inputs, deduplicate, and output structured JSONL files safely."
+    )
     extract.add_argument(
         "--source",
         choices=["findings", "events", "raw_events"],
         required=True,
-        help="the target data index source",
+        help="target storage index category to query",
     )
     extract.add_argument(
         "--since",
         default="24h",
-        help="relative time range duration (e.g. 24h, 7d)",
+        help="extraction time frame start (e.g., 24h, 7d, or ISO-8601 UTC timestamp)",
     )
     extract.add_argument(
         "--output",
         default="extracted_logs.jsonl",
-        help="output path for raw JSONL file",
+        help="output destination path of the target JSONL file",
     )
+    # Point 4: Unlimited by default (None value is verified in extractor)
     extract.add_argument(
         "--limit",
         type=int,
-        default=5000,
-        help="maximum records to save",
+        default=None,
+        help="maximum number of records to retrieve (default: unlimited extraction)",
+    )
+    # Point 14: Overwrite and append controls
+    extract.add_argument(
+        "--write-mode",
+        choices=["overwrite", "append"],
+        default="overwrite",
+        help="choose whether to overwrite the target destination or append new records",
     )
 
-    # Phase 2 Visualizer Parser Configuration
-    view = commands.add_parser("view", help="render JSONL files as a beautiful structured Tree")
+    view = commands.add_parser("view", help="render local JSONL files as structured trees")
     view.add_argument(
         "--file",
         default="extracted_logs.jsonl",
@@ -190,21 +201,44 @@ def render_status(payload: dict[str, Any]) -> None:
         console.print(f"[yellow]Warning:[/yellow] {warning}")
 
 
-def search_options(args: argparse.Namespace, kind: str) -> SearchOptions:
-    return SearchOptions(
-        kind=kind,
-        since=args.since,
-        agent_id=args.agent_id,
-        rule_id=args.rule_id,
-        severity=args.severity,
-        page=args.page,
-        limit=args.limit,
-    )
-
-
 def main() -> int:
     args = parser().parse_args()
     try:
+        # Point 11: Execute view mode completely independently of Wazuh server checks
+        if args.command == "view":
+            try:
+                with open(args.file, "r", encoding="utf-8") as f:
+                    lines = [f.readline() for _ in range(args.limit)]
+                    lines = [line.strip() for line in lines if line.strip()]
+            except FileNotFoundError:
+                raise WazuhTerminalError(f"Log file not found: {args.file}. Run 'extract' first!")
+
+            if not lines:
+                console.print("[yellow]The specified log file is empty.[/]")
+                return 0
+
+            for index, line in enumerate(lines, 1):
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError as err:
+                    raise WazuhTerminalError(f"Failed to parse line {index} as valid JSON: {err}")
+
+                # Skip and show notice if line is the top-level metadata block
+                if "_metadata" in data:
+                    console.print(f"[bold cyan]Extraction Metadata Block Detected:[/bold cyan]")
+                    root_tree = Tree("[bold cyan]Metadata Details[/bold cyan]")
+                    dict_to_tree(data["_metadata"], root_tree)
+                    console.print(root_tree)
+                    console.print("-" * console.width)
+                    continue
+
+                root_tree = Tree(f"[bold green]Document #{index} ({data.get('_id', 'unknown')})[/bold green]")
+                dict_to_tree(data, root_tree)
+                console.print(root_tree)
+                console.print("-" * console.width)
+            return 0
+
+        # Run configurations only for endpoints requiring live connections
         config = load_config()
         manager, indexer = create_clients(config)
 
@@ -231,7 +265,15 @@ def main() -> int:
             return 0
 
         if args.command in {"alerts", "events"}:
-            options = search_options(args, args.command)
+            options = SearchOptions(
+                kind=args.command,
+                since=args.since,
+                agent_id=args.agent_id,
+                rule_id=args.rule_id,
+                severity=args.severity,
+                page=args.page,
+                limit=args.limit,
+            )
             result = indexer.search(
                 "findings" if args.command == "alerts" else "events",
                 build_search_body(options),
@@ -272,44 +314,61 @@ def main() -> int:
                 run_dashboard(console, manager, indexer, args.since, args.live, interval)
             return 0
 
-        # Phase 2 Extractor Execution Block
+        # Phase 2 High-Power Extractor Execution block
         if args.command == "extract":
-            from datetime import datetime, timezone
-            from wazuh_terminal.extractor import LogExtractor, export_to_jsonl
+            from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
+            from wazuh_terminal.extractor import LogExtractor, export_to_jsonl_safely
 
-            console.print(f"[bold blue]Starting deep extraction on source: {args.source}...[/]")
             extractor = LogExtractor(indexer)
-            record_stream = extractor.extract_stream(source=args.source, since=args.since)
+            
+            # Point 13: Build rich metadata envelope
+            extraction_meta = {
+                "source": args.source,
+                "start_time": datetime.now(timezone.utc).isoformat() + " UTC",
+                "time_range_filter": args.since,
+                "limit": args.limit,
+                "write_mode": args.write_mode
+            }
 
-            saved_count = export_to_jsonl(record_stream, args.output, args.limit)
+            # Point 12: Structured interactive reporting console panel
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold blue]{task.description}[/bold blue]"),
+                BarColumn(),
+                TextColumn("[yellow]{task.completed} docs[/yellow]"),
+                console=console
+            ) as progress:
+                
+                task_id = progress.add_task("Retrieving dynamic index mapping...", total=None)
+                resolved_indices = extractor.resolve_indices(args.source)
+                
+                progress.update(
+                    task_id,
+                    description=f"Extracting {len(resolved_indices)} indices dynamically..."
+                )
+                
+                def progress_callback(batch_count: int) -> None:
+                    progress.advance(task_id, advance=batch_count)
+
+                stream = extractor.extract_stream(
+                    source=args.source,
+                    since=args.since,
+                    progress_callback=progress_callback
+                )
+
+                saved_count = export_to_jsonl_safely(
+                    stream=stream,
+                    filepath=args.output,
+                    limit=args.limit,
+                    write_mode=args.write_mode,
+                    metadata=extraction_meta
+                )
+
+                progress.update(task_id, description="Atomic write complete!")
+                
             console.print(
-                f"[bold green]Successfully saved {saved_count} raw documents to {args.output} at {datetime.now(timezone.utc).isoformat()} UTC[/]"
+                f"[bold green]Successfully saved {saved_count} raw documents dynamically to {args.output} at {datetime.now(timezone.utc).isoformat()} UTC[/]"
             )
-            return 0
-
-        # Phase 2 Structured Tree Viewer Block
-        if args.command == "view":
-            try:
-                with open(args.file, "r", encoding="utf-8") as f:
-                    lines = [f.readline() for _ in range(args.limit)]
-                    lines = [line.strip() for line in lines if line.strip()]
-            except FileNotFoundError:
-                raise WazuhTerminalError(f"Log file not found: {args.file}. Run 'extract' first!")
-
-            if not lines:
-                console.print("[yellow]The specified log file is empty.[/]")
-                return 0
-
-            for index, line in enumerate(lines, 1):
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError as err:
-                    raise WazuhTerminalError(f"Failed to parse line {index} as valid JSON: {err}")
-
-                root_tree = Tree(f"[bold green]Document #{index} ({data.get('_id', 'unknown')})[/bold green]")
-                dict_to_tree(data, root_tree)
-                console.print(root_tree)
-                console.print("-" * console.width)
             return 0
 
         raise WazuhTerminalError(f"Unknown command: {args.command}")

@@ -3,3 +3,8 @@
 __pycache__/
 *.pyc
 certs/*.pem
+
+# Phase 2 Extraction logs
+*.jsonl
+*.tmp
+.env
