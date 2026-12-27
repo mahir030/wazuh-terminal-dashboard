@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 from typing import Any
 
 from rich.console import Console
+from rich.tree import Tree
 
 from wazuh_terminal.client import create_clients
 from wazuh_terminal.config import load_config
@@ -43,6 +45,31 @@ def add_search_options(parser: argparse.ArgumentParser, findings: bool) -> None:
     add_output(parser)
 
 
+def dict_to_tree(data: Any, tree: Tree, key: str | None = None) -> None:
+    """Recursively converts nested dictionaries and lists into a beautiful visual Tree."""
+    label = f"[bold blue]{key}[/bold blue]: " if key else ""
+    
+    if isinstance(data, dict):
+        branch = tree.add(label + "[bold yellow]{}[/bold yellow]")
+        for k, v in data.items():
+            dict_to_tree(v, branch, k)
+    elif isinstance(data, list):
+        branch = tree.add(label + "[bold cyan][][/bold cyan]")
+        for i, item in enumerate(data):
+            dict_to_tree(item, branch, f"[{i}]")
+    else:
+        # Highlight values based on type
+        if isinstance(data, bool):
+            val_str = f"[bold magenta]{data}[/bold magenta]"
+        elif isinstance(data, (int, float)):
+            val_str = f"[green]{data}[/green]"
+        elif str(data).startswith("http"):
+            val_str = f"[underline sky_blue3]{data}[/underline sky_blue3]"
+        else:
+            val_str = f"[white]\"{data}\"[/white]"
+        tree.add(label + val_str)
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         description="Read-only Wazuh 5 terminal client",
@@ -74,6 +101,45 @@ def parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--live", action="store_true")
     dashboard.add_argument("--interval", type=int)
     add_output(dashboard)
+
+    # Phase 2 Extractor Parser Configuration
+    extract = commands.add_parser("extract", help="deep raw log extraction")
+    extract.add_argument(
+        "--source",
+        choices=["findings", "events", "raw_events"],
+        required=True,
+        help="the target data index source",
+    )
+    extract.add_argument(
+        "--since",
+        default="24h",
+        help="relative time range duration (e.g. 24h, 7d)",
+    )
+    extract.add_argument(
+        "--output",
+        default="extracted_logs.jsonl",
+        help="output path for raw JSONL file",
+    )
+    extract.add_argument(
+        "--limit",
+        type=int,
+        default=5000,
+        help="maximum records to save",
+    )
+
+    # Phase 2 Visualizer Parser Configuration
+    view = commands.add_parser("view", help="render JSONL files as a beautiful structured Tree")
+    view.add_argument(
+        "--file",
+        default="extracted_logs.jsonl",
+        help="the JSONL file path to load",
+    )
+    view.add_argument(
+        "--limit",
+        type=int,
+        default=3,
+        help="number of logs to display starting from the top",
+    )
     return root
 
 
@@ -204,6 +270,46 @@ def main() -> int:
                 print_json(snapshot_data(collect_snapshot(manager, indexer, args.since)))
             else:
                 run_dashboard(console, manager, indexer, args.since, args.live, interval)
+            return 0
+
+        # Phase 2 Extractor Execution Block
+        if args.command == "extract":
+            from datetime import datetime, timezone
+            from wazuh_terminal.extractor import LogExtractor, export_to_jsonl
+
+            console.print(f"[bold blue]Starting deep extraction on source: {args.source}...[/]")
+            extractor = LogExtractor(indexer)
+            record_stream = extractor.extract_stream(source=args.source, since=args.since)
+
+            saved_count = export_to_jsonl(record_stream, args.output, args.limit)
+            console.print(
+                f"[bold green]Successfully saved {saved_count} raw documents to {args.output} at {datetime.now(timezone.utc).isoformat()} UTC[/]"
+            )
+            return 0
+
+        # Phase 2 Structured Tree Viewer Block
+        if args.command == "view":
+            try:
+                with open(args.file, "r", encoding="utf-8") as f:
+                    lines = [f.readline() for _ in range(args.limit)]
+                    lines = [line.strip() for line in lines if line.strip()]
+            except FileNotFoundError:
+                raise WazuhTerminalError(f"Log file not found: {args.file}. Run 'extract' first!")
+
+            if not lines:
+                console.print("[yellow]The specified log file is empty.[/]")
+                return 0
+
+            for index, line in enumerate(lines, 1):
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError as err:
+                    raise WazuhTerminalError(f"Failed to parse line {index} as valid JSON: {err}")
+
+                root_tree = Tree(f"[bold green]Document #{index} ({data.get('_id', 'unknown')})[/bold green]")
+                dict_to_tree(data, root_tree)
+                console.print(root_tree)
+                console.print("-" * console.width)
             return 0
 
         raise WazuhTerminalError(f"Unknown command: {args.command}")
