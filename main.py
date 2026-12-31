@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -102,7 +103,7 @@ def parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--interval", type=int)
     add_output(dashboard)
 
-    # Point 16: Improve CLI documentation with robust option coverage
+    # Phase 2 Extractor Parser Configuration
     extract = commands.add_parser(
         "extract",
         help="extract comprehensive logs dynamically from Wazuh indices",
@@ -124,14 +125,12 @@ def parser() -> argparse.ArgumentParser:
         default="extracted_logs.jsonl",
         help="output destination path of the target JSONL file",
     )
-    # Point 4: Unlimited by default (None value is verified in extractor)
     extract.add_argument(
         "--limit",
         type=int,
         default=None,
         help="maximum number of records to retrieve (default: unlimited extraction)",
     )
-    # Point 14: Overwrite and append controls
     extract.add_argument(
         "--write-mode",
         choices=["overwrite", "append"],
@@ -139,6 +138,7 @@ def parser() -> argparse.ArgumentParser:
         help="choose whether to overwrite the target destination or append new records",
     )
 
+    # Phase 2 Structured Log Tree Viewer
     view = commands.add_parser("view", help="render local JSONL files as structured trees")
     view.add_argument(
         "--file",
@@ -150,6 +150,44 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         default=3,
         help="number of logs to display starting from the top",
+    )
+
+    # Phase 2 Real-time Log Streamer Command
+    stream = commands.add_parser(
+        "stream",
+        help="tail and stream incoming security logs in real-time",
+        description="Continuously poll the indexer database and scroll new records on screen as they arrive."
+    )
+    stream.add_argument(
+        "--source",
+        choices=["findings", "events", "raw_events"],
+        default="findings",
+        help="the index source category to stream",
+    )
+    stream.add_argument(
+        "--interval",
+        type=int,
+        default=2,
+        help="polling pause interval in seconds between indexer checks",
+    )
+    stream.add_argument(
+        "--severity",
+        choices=SEVERITIES,
+        default=None,
+        help="filter findings stream to show only specific alert levels",
+    )
+
+    # New Phase 2 AI Automated Analysis & Telegram PDF Command
+    analyze = commands.add_parser(
+        "analyze",
+        help="run automated AI threat analysis and deliver PDF alerts to Telegram",
+        description="Actively monitor the indexer for critical findings, parse context, run AI audit, and output PDFs."
+    )
+    analyze.add_argument(
+        "--interval",
+        type=int,
+        default=5,
+        help="polling interval in seconds between incident checks"
     )
     return root
 
@@ -204,7 +242,10 @@ def render_status(payload: dict[str, Any]) -> None:
 def main() -> int:
     args = parser().parse_args()
     try:
-        # Point 11: Execute view mode completely independently of Wazuh server checks
+        # Load environment secrets safely
+        from dotenv import load_dotenv
+        load_dotenv()
+
         if args.command == "view":
             try:
                 with open(args.file, "r", encoding="utf-8") as f:
@@ -223,7 +264,6 @@ def main() -> int:
                 except json.JSONDecodeError as err:
                     raise WazuhTerminalError(f"Failed to parse line {index} as valid JSON: {err}")
 
-                # Skip and show notice if line is the top-level metadata block
                 if "_metadata" in data:
                     console.print(f"[bold cyan]Extraction Metadata Block Detected:[/bold cyan]")
                     root_tree = Tree("[bold cyan]Metadata Details[/bold cyan]")
@@ -238,7 +278,6 @@ def main() -> int:
                 console.print("-" * console.width)
             return 0
 
-        # Run configurations only for endpoints requiring live connections
         config = load_config()
         manager, indexer = create_clients(config)
 
@@ -314,14 +353,13 @@ def main() -> int:
                 run_dashboard(console, manager, indexer, args.since, args.live, interval)
             return 0
 
-        # Phase 2 High-Power Extractor Execution block
+        # Phase 2 Extractor Execution block
         if args.command == "extract":
             from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
             from wazuh_terminal.extractor import LogExtractor, export_to_jsonl_safely
 
             extractor = LogExtractor(indexer)
             
-            # Point 13: Build rich metadata envelope
             extraction_meta = {
                 "source": args.source,
                 "start_time": datetime.now(timezone.utc).isoformat() + " UTC",
@@ -330,7 +368,6 @@ def main() -> int:
                 "write_mode": args.write_mode
             }
 
-            # Point 12: Structured interactive reporting console panel
             with Progress(
                 SpinnerColumn(),
                 TextColumn("[bold blue]{task.description}[/bold blue]"),
@@ -369,6 +406,45 @@ def main() -> int:
             console.print(
                 f"[bold green]Successfully saved {saved_count} raw documents dynamically to {args.output} at {datetime.now(timezone.utc).isoformat()} UTC[/]"
             )
+            return 0
+
+        # Phase 2 Real-Time Log Streamer Block
+        if args.command == "stream":
+            from wazuh_terminal.streamer import LogStreamer
+            
+            streamer = LogStreamer(indexer, console)
+            streamer.stream_logs(
+                source=args.source,
+                interval=args.interval,
+                severity_filter=args.severity
+            )
+            return 0
+
+        # New Phase 2 AI Automated Analysis Daemon Command
+        if args.command == "analyze":
+            from wazuh_terminal.analyzer import SecurityResponder
+
+            openai_key = os.getenv("OPENAI_API_KEY")
+            openai_base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+            openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+            tg_token = os.getenv("TELEGRAM_BOT_TOKEN")
+            tg_chat = os.getenv("TELEGRAM_CHANNEL_ID")
+
+            if not all([openai_key, tg_token, tg_chat]):
+                raise WazuhTerminalError(
+                    "Missing keys in .env. Ensure OPENAI_API_KEY, TELEGRAM_BOT_TOKEN, and TELEGRAM_CHANNEL_ID are set."
+                )
+
+            responder = SecurityResponder(
+                indexer=indexer,
+                console=console,
+                openai_key=openai_key,
+                openai_base_url=openai_base,
+                openai_model=openai_model,
+                tg_token=tg_token,
+                tg_channel_id=tg_chat
+            )
+            responder.start_polling(interval=args.interval)
             return 0
 
         raise WazuhTerminalError(f"Unknown command: {args.command}")
